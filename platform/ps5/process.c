@@ -1006,6 +1006,26 @@ build_payload_args(pid_t pid, const psx_spawn_options_t *options)
     }
 }
 
+/* Run a stopped process until addr, then restore the original instruction. */
+static int
+run_to_address(pid_t pid, intptr_t addr)
+{
+    static const uint8_t int3 = 0xcc;
+    uint8_t original_byte;
+
+    if(kernel_mprotect(pid, addr, PAGE_SIZE,
+                       PROT_READ | PROT_WRITE | PROT_EXEC) ||
+       pt_copyout(pid, addr, &original_byte, sizeof(original_byte)) ||
+       pt_copyin(pid, &int3, addr, sizeof(int3)) ||
+       pt_continue(pid, SIGCONT) ||
+       wait_for_stop(pid, PSX_WAIT_LIMIT_MS, NULL) != 0 ||
+       pt_copyin(pid, &original_byte, addr, sizeof(original_byte))) {
+        return -1;
+    }
+
+    return 0;
+}
+
 /*
  * Give the payload's libc an unlimited heap (reference-loader behaviour).
  *
@@ -1489,9 +1509,23 @@ psx_platform_spawn(const psx_spawn_options_t *options,
      * what made the first hardware spawns fail at ATTACH.
      */
 
-    /* Let the kernel assign process parameters to the eboot. */
-    if(pt_syscall(pid, SYS_PROCESS_NEEDED_AND_RELOCATE)) {
-        PSX_LOGW("ps5: process_needed_and_relocate failed");
+    /*
+     * Let the kernel assign process parameters to the eboot. Injecting the
+     * syscall does not work on 14.xx: let libkernel make the call and stop
+     * just after it (same offsets as ps5-payload-dev/elfldr).
+     */
+    if(kernel_get_fw_version() < 0x14000000) {
+        if(pt_syscall(pid, SYS_PROCESS_NEEDED_AND_RELOCATE)) {
+            PSX_LOGW("ps5: process_needed_and_relocate failed");
+        }
+    } else if(!(brkpoint = kernel_dynlib_entry_addr(pid, 1)) ||
+              run_to_address(pid, brkpoint + 15)) {
+        stage_set(failure, PSX_SPAWN_STAGE_RELOCATE, errno,
+                  "libkernel relocation breakpoint failed");
+        PSX_LOGE("ps5: libkernel relocation breakpoint failed");
+        pt_detach(pid, SIGKILL);
+        free(elf);
+        return -1;
     }
 
     set_heap_size(pid, -1);
@@ -1507,7 +1541,7 @@ psx_platform_spawn(const psx_spawn_options_t *options,
         free(elf);
         return -1;
     }
-    brkpoint += 58;
+    brkpoint += kernel_get_fw_version() < 0x14000000 ? 58 : 63;
 
     if(kernel_mprotect(pid, brkpoint, PAGE_SIZE,
                        PROT_READ | PROT_WRITE | PROT_EXEC)) {
