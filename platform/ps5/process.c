@@ -60,6 +60,7 @@
  * waits for a stop must not block the whole daemon. */
 #define PSX_PT_STEP_LIMIT 4000000u
 #define PSX_WAIT_LIMIT_MS 10000
+#define PSX_REAP_LIMIT_MS 2000
 
 static int
 wait_for_stop(pid_t pid, int timeout_ms, int *status_out)
@@ -1008,8 +1009,7 @@ build_payload_args(pid_t pid, const psx_spawn_options_t *options)
 
 /*
  * Wait for the breakpoint at addr. Any other stop is an error: the code before
- * the breakpoint has not run. On a timeout the process is still running and
- * PT_DETACH needs a stopped one, so kill it here.
+ * the breakpoint has not run.
  */
 static int
 wait_for_breakpoint(pid_t pid, intptr_t addr)
@@ -1018,10 +1018,6 @@ wait_for_breakpoint(pid_t pid, intptr_t addr)
     int status = 0;
 
     if(wait_for_stop(pid, PSX_WAIT_LIMIT_MS, &status) != 0) {
-        if(errno == ETIMEDOUT) {
-            kill(pid, SIGKILL);
-            errno = ETIMEDOUT;
-        }
         return -1;
     }
 
@@ -1040,6 +1036,19 @@ wait_for_breakpoint(pid_t pid, intptr_t addr)
     }
 
     return 0;
+}
+
+/*
+ * End a victim after a failed breakpoint and collect its exit status.
+ * PT_DETACH needs a stopped process, so kill one that is still running.
+ */
+static void
+reap_victim(pid_t pid)
+{
+    if(pt_detach(pid, SIGKILL) && waitpid(pid, NULL, WNOHANG) == 0) {
+        kill(pid, SIGKILL);
+    }
+    (void)wait_for_stop(pid, PSX_REAP_LIMIT_MS, NULL);
 }
 
 /* Run a stopped process until addr, then restore the original instruction. */
@@ -1559,7 +1568,7 @@ psx_platform_spawn(const psx_spawn_options_t *options,
         stage_set(failure, PSX_SPAWN_STAGE_RELOCATE, errno,
                   "libkernel relocation breakpoint failed");
         PSX_LOGE("ps5: libkernel relocation breakpoint failed");
-        pt_detach(pid, SIGKILL);
+        reap_victim(pid);
         free(elf);
         return -1;
     }
@@ -1612,7 +1621,7 @@ psx_platform_spawn(const psx_spawn_options_t *options,
         stage_set(failure, PSX_SPAWN_STAGE_SET_REGISTERS, errno,
                   "eboot entry breakpoint never hit");
         PSX_LOGE("ps5: entry breakpoint not reached");
-        pt_detach(pid, SIGKILL);
+        reap_victim(pid);
         free(elf);
         return -1;
     }
