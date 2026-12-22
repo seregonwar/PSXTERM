@@ -1006,30 +1006,56 @@ build_payload_args(pid_t pid, const psx_spawn_options_t *options)
     }
 }
 
+/*
+ * Wait for the breakpoint at addr. Any other stop is an error: the code before
+ * the breakpoint has not run. On a timeout the process is still running and
+ * PT_DETACH needs a stopped one, so kill it here.
+ */
+static int
+wait_for_breakpoint(pid_t pid, intptr_t addr)
+{
+    struct reg regs;
+    int status = 0;
+
+    if(wait_for_stop(pid, PSX_WAIT_LIMIT_MS, &status) != 0) {
+        if(errno == ETIMEDOUT) {
+            kill(pid, SIGKILL);
+            errno = ETIMEDOUT;
+        }
+        return -1;
+    }
+
+    if(!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+        errno = EINTR;
+        return -1;
+    }
+
+    /* int3 leaves the instruction pointer just after the breakpoint byte. */
+    if(pt_getregs(pid, &regs)) {
+        return -1;
+    }
+    if(regs.r_rip != addr + 1) {
+        errno = EINTR;
+        return -1;
+    }
+
+    return 0;
+}
+
 /* Run a stopped process until addr, then restore the original instruction. */
 static int
 run_to_address(pid_t pid, intptr_t addr)
 {
     static const uint8_t int3 = 0xcc;
     uint8_t original_byte;
-    int status = 0;
 
     if(kernel_mprotect(pid, addr, PAGE_SIZE,
                        PROT_READ | PROT_WRITE | PROT_EXEC) ||
        pt_copyout(pid, addr, &original_byte, sizeof(original_byte)) ||
        pt_copyin(pid, &int3, addr, sizeof(int3)) ||
        pt_continue(pid, SIGCONT) ||
-       wait_for_stop(pid, PSX_WAIT_LIMIT_MS, &status) != 0) {
-        return -1;
-    }
-
-    /* Any other stop means the breakpoint was not reached. */
-    if(!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
-        errno = EINTR;
-        return -1;
-    }
-
-    if(pt_copyin(pid, &original_byte, addr, sizeof(original_byte))) {
+       wait_for_breakpoint(pid, addr) ||
+       pt_copyin(pid, &original_byte, addr, sizeof(original_byte))) {
         return -1;
     }
 
@@ -1582,10 +1608,10 @@ psx_platform_spawn(const psx_spawn_options_t *options,
         return -1;
     }
 
-    if(wait_for_stop(pid, PSX_WAIT_LIMIT_MS, NULL) != 0) {
+    if(wait_for_breakpoint(pid, brkpoint) != 0) {
         stage_set(failure, PSX_SPAWN_STAGE_SET_REGISTERS, errno,
                   "eboot entry breakpoint never hit");
-        PSX_LOGE("ps5: entry breakpoint timeout");
+        PSX_LOGE("ps5: entry breakpoint not reached");
         pt_detach(pid, SIGKILL);
         free(elf);
         return -1;
