@@ -1012,14 +1012,24 @@ run_to_address(pid_t pid, intptr_t addr)
 {
     static const uint8_t int3 = 0xcc;
     uint8_t original_byte;
+    int status = 0;
 
     if(kernel_mprotect(pid, addr, PAGE_SIZE,
                        PROT_READ | PROT_WRITE | PROT_EXEC) ||
        pt_copyout(pid, addr, &original_byte, sizeof(original_byte)) ||
        pt_copyin(pid, &int3, addr, sizeof(int3)) ||
        pt_continue(pid, SIGCONT) ||
-       wait_for_stop(pid, PSX_WAIT_LIMIT_MS, NULL) != 0 ||
-       pt_copyin(pid, &original_byte, addr, sizeof(original_byte))) {
+       wait_for_stop(pid, PSX_WAIT_LIMIT_MS, &status) != 0) {
+        return -1;
+    }
+
+    /* Any other stop means the breakpoint was not reached. */
+    if(!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+        errno = EINTR;
+        return -1;
+    }
+
+    if(pt_copyin(pid, &original_byte, addr, sizeof(original_byte))) {
         return -1;
     }
 
